@@ -31,6 +31,7 @@ from app.jobs.import_jobs import (
     run_github_import,
 )
 from app.repositories.import_jobs import ImportJobRepository
+from app.repositories.import_admission import ImportAdmissionChanged, ImportHistoryQuarantined
 from app.repositories.workspaces import WorkspaceRepository
 
 router = APIRouter(prefix="/imports", tags=["imports"])
@@ -103,6 +104,10 @@ def import_github(
             mode=request.mode,
         )
         return job
+    except (ImportHistoryQuarantined, ImportAdmissionChanged) as exc:
+        raise HTTPException(
+            status_code=409, detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
     except RepositoryAccessError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ActiveImportConflict as exc:
@@ -254,6 +259,10 @@ async def github_webhook(
                 mode="since_last_sync",
             )
         return result
+    except ImportAdmissionChanged as exc:
+        raise HTTPException(
+            status_code=409, detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

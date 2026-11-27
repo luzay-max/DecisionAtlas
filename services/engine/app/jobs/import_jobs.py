@@ -6,12 +6,14 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 from time import monotonic
-from urllib.parse import urlparse
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
+from sqlalchemy import select
 
 from app.config import get_settings
+from app.db.models import GitHubAppInstallation, GitHubWebhookDelivery
 from app.db.session import get_db_session
 from app.extractor.pipeline import CandidateExtractionPipeline, ExtractionRunStats
 from app.ingest.github_client import GitHubClient, GitHubIncompleteCoverageError, GitHubNetworkError
@@ -32,6 +34,16 @@ from app.repositories.decisions import DecisionRepository
 from app.repositories.github_installations import GitHubAppInstallationRepository
 from app.repositories.github_token_access_sources import GitHubTokenAccessSourceRepository
 from app.repositories.import_jobs import ImportJobRepository
+from app.repositories.import_admission import (
+    ImportAdmissionChanged,
+    ImportHistoryQuarantined,
+    begin_admission,
+    ensure_not_quarantined,
+    lock_admission_key,
+    lock_owner_admission,
+    validate_workspace_identity,
+)
+from app.repository_identity import canonical_github_repository
 from app.repositories.source_refs import SourceRefRepository
 from app.repositories.workspaces import WorkspaceRepository
 from app.security.github_tokens import CredentialProtectionError, active_key_id
@@ -74,10 +86,10 @@ def queue_github_import(
     trigger_delivery_id: str | None = None,
 ) -> dict[str, int | str | None]:
     session = get_db_session()
-    job_id = str(uuid4())
     try:
         repo_ref, repo_url = _normalize_repo(repo)
         effective_owner_scope = _owner_scope(owner_scope)
+        ensure_not_quarantined(session, owner_scope=effective_owner_scope, repo=repo_ref)
         resolved_access_source_type, resolved_access_source_ref = _default_access_source_for_repo(
             session=session,
             owner_scope=effective_owner_scope,
@@ -85,22 +97,8 @@ def queue_github_import(
             access_source_type=access_source_type,
             access_source_ref=access_source_ref,
         )
-        preflight_validated = False
-        if resolved_access_source_type == "github_token":
-            try:
-                _preflight_repository_access(
-                    session=session,
-                    repo_ref=repo_ref,
-                    owner_scope=effective_owner_scope,
-                    access_source_type=resolved_access_source_type,
-                    access_source_ref=resolved_access_source_ref,
-                )
-                preflight_validated = True
-            except RepositoryAccessError:
-                session.commit()
-                raise
         workspaces = WorkspaceRepository(session)
-        workspace = _resolve_workspace(
+        workspace = _preview_import_workspace(
             workspaces=workspaces,
             workspace_slug=workspace_slug,
             owner_scope=effective_owner_scope,
@@ -109,7 +107,9 @@ def queue_github_import(
             access_source_type=resolved_access_source_type,
             access_source_ref=resolved_access_source_ref,
         )
-        if not preflight_validated:
+        if mode not in {"full", "since_last_sync"}:
+            raise ValueError(f"Unsupported import mode: {mode}")
+        try:
             _preflight_repository_access(
                 session=session,
                 repo_ref=repo_ref,
@@ -117,26 +117,90 @@ def queue_github_import(
                 access_source_type=workspace.access_source_type,
                 access_source_ref=workspace.access_source_ref,
             )
-        if mode not in {"full", "since_last_sync"}:
-            raise ValueError(f"Unsupported import mode: {mode}")
-
-        jobs = ImportJobRepository(session)
-        active_job = jobs.latest_active_for_workspace(workspace.id)
-        if active_job is not None:
-            raise ActiveImportConflict(active_job=serialize_import_job(session=session, job=active_job))
-        job = jobs.create(
-            job_id=job_id,
-            workspace_id=workspace.id,
-            repo=repo_ref,
-            mode=mode,
-            sync_origin=sync_origin or _default_sync_origin(mode=mode, access_source_type=workspace.access_source_type),
-            trigger_event=trigger_event,
+        except RepositoryAccessError:
+            if workspace.access_source_type == "github_token":
+                session.commit()
+            raise
+        validate_workspace_identity(workspace, owner_scope=effective_owner_scope, repo=repo_ref)
+        validated_source = (workspace.access_source_type, workspace.access_source_ref)
+        binding_snapshot = workspace.binding_snapshot
+        # Only access-validation bookkeeping can be dirty here. Workspace
+        # binding/creation belongs to the following admission transaction.
+        session.commit()
+        begin_admission(session)
+        lock_owner_admission(session, effective_owner_scope)
+        ensure_not_quarantined(session, owner_scope=effective_owner_scope, repo=repo_ref)
+        current = _preview_import_workspace(
+            workspaces=WorkspaceRepository(session), workspace_slug=workspace_slug,
+            owner_scope=effective_owner_scope, repo_ref=repo_ref, repo_url=repo_url,
+            access_source_type=resolved_access_source_type,
+            access_source_ref=resolved_access_source_ref, lock=True,
+        )
+        if binding_snapshot is not None and binding_snapshot != current.binding_snapshot:
+            raise ImportAdmissionChanged("Repository access binding changed during preflight; retry admission")
+        workspace = _resolve_workspace(
+            workspaces=WorkspaceRepository(session), workspace_slug=workspace_slug,
+            owner_scope=effective_owner_scope, repo_ref=repo_ref, repo_url=repo_url,
+            access_source_type=resolved_access_source_type,
+            access_source_ref=resolved_access_source_ref,
+        )
+        _lock_validated_workspace(session, workspace, owner_scope=effective_owner_scope,
+                                  repo=repo_ref, validated_source=validated_source)
+        job = _create_admitted_job(
+            session, workspace=workspace, repo=repo_ref, mode=mode,
+            sync_origin=sync_origin, trigger_event=trigger_event,
             trigger_delivery_id=trigger_delivery_id,
         )
+        response = serialize_import_job(session=session, job=job)
         session.commit()
-        return serialize_import_job(session=session, job=job)
+        return response
     finally:
         session.close()
+
+
+def _lock_validated_workspace(session, workspace, *, owner_scope, repo, validated_source) -> None:
+    session.refresh(workspace, with_for_update=True)
+    validate_workspace_identity(workspace, owner_scope=owner_scope, repo=repo)
+    if (workspace.access_source_type, workspace.access_source_ref) != validated_source:
+        raise ImportAdmissionChanged("Repository access binding changed during preflight; retry admission")
+
+
+def _preview_import_workspace(*, workspaces, workspace_slug, owner_scope, repo_ref,
+                              repo_url, access_source_type, access_source_ref, lock=False):
+    """Resolve preflight access without creating or binding workspace rows."""
+    existing = (
+        workspaces.get_by_slug(workspace_slug) if workspace_slug else
+        workspaces.get_by_repo_identity(owner_scope=owner_scope, repo_identity=repo_ref)
+        or workspaces.get_by_slug(_workspace_slug(repo_ref, owner_scope=owner_scope))
+    )
+    if workspace_slug and existing is None:
+        raise ValueError(f"Workspace not found: {workspace_slug}")
+    if existing is not None and lock:
+        workspaces.session.refresh(existing, with_for_update=True)
+    if existing is not None:
+        validate_workspace_identity(existing, owner_scope=owner_scope, repo=repo_ref)
+    return SimpleNamespace(
+        owner_scope=owner_scope,
+        access_source_type=access_source_type or (existing.access_source_type if existing else "public"),
+        access_source_ref=access_source_ref or (existing.access_source_ref if existing else None),
+        repo_identity=repo_ref, repo_url=repo_url,
+        binding_snapshot=(existing.id, existing.owner_scope, existing.repo_identity, existing.repo_url,
+                          existing.access_source_type, existing.access_source_ref) if existing else None,
+    )
+
+
+def _create_admitted_job(session, *, workspace, repo, mode, sync_origin=None,
+                         trigger_event=None, trigger_delivery_id=None):
+    ensure_not_quarantined(session, owner_scope=workspace.owner_scope, repo=repo)
+    jobs = ImportJobRepository(session)
+    active_job = jobs.latest_active_for_workspace(workspace.id)
+    if active_job is not None:
+        raise ActiveImportConflict(active_job=serialize_import_job(session=session, job=active_job))
+    return jobs.create(
+        job_id=str(uuid4()), workspace_id=workspace.id, repo=repo, mode=mode,
+        sync_origin=sync_origin or _default_sync_origin(mode=mode, access_source_type=workspace.access_source_type),
+        trigger_event=trigger_event, trigger_delivery_id=trigger_delivery_id,
+    )
 
 
 def run_github_import(*, job_id: str, workspace_slug: str, repo: str, mode: str = "full") -> dict[str, int | str | None]:
@@ -166,6 +230,20 @@ def run_github_import(*, job_id: str, workspace_slug: str, repo: str, mode: str 
                 continue
             if job.status != "queued":
                 return serialize_import_job(session=session, job=job)
+            # Admission only: no claim lease or recovery is enabled here.
+            owner_scope = workspace.owner_scope
+            session.rollback()
+            begin_admission(session)
+            lock_owner_admission(session, owner_scope)
+            session.refresh(workspace, with_for_update=True)
+            session.refresh(job, with_for_update=True)
+            validate_workspace_identity(workspace, owner_scope=owner_scope, repo=repo)
+            if job.workspace_id != workspace.id or canonical_github_repository(job.repo) != canonical_github_repository(repo):
+                raise ValueError("Import job does not match the requested workspace/repository")
+            if job.status != "queued":
+                session.rollback()
+                continue
+            ensure_not_quarantined(session, owner_scope=owner_scope, repo=repo)
             try:
                 jobs.mark_running(job_id, stage=current_stage)
             except ValueError:
@@ -364,6 +442,10 @@ def run_github_import(*, job_id: str, workspace_slug: str, repo: str, mode: str 
             extra=build_log_context(job_id=job_id, workspace_id=workspace.id),
         )
         return serialize_import_job(session=session, job=job)
+    except ImportHistoryQuarantined:
+        # Preserve the parked job and all legacy evidence for disposition.
+        session.rollback()
+        return serialize_import_job(session=session, job=jobs.get_by_job_id(job_id))
     except Exception as exc:
         session.rollback()
         jobs = ImportJobRepository(session)
@@ -685,10 +767,18 @@ def handle_github_webhook(
 ) -> dict[str, object | None]:
     settings = get_settings()
     _validate_webhook_signature(body=body, signature=signature, secret=settings.github_app_webhook_secret)
+    if not _valid_webhook_header(delivery_id, limit=255):
+        raise ValueError("A valid GitHub webhook delivery ID is required")
+    if not _valid_webhook_header(event_name, limit=100):
+        raise ValueError("Invalid GitHub webhook event")
     payload = json.loads(body.decode("utf-8") or "{}")
+    if not isinstance(payload, dict):
+        raise ValueError("GitHub webhook payload must be an object")
     installation_id = _extract_installation_id(payload)
     repo = _extract_repo_full_name(payload)
     action = payload.get("action")
+    if action is not None and not isinstance(action, str):
+        raise ValueError("GitHub webhook action must be a string")
 
     result: dict[str, object | None] = {
         "event": event_name,
@@ -698,59 +788,130 @@ def handle_github_webhook(
         "installation_id": installation_id,
         "status": "ignored",
     }
-    if event_name not in QUALIFYING_WEBHOOK_EVENTS:
-        result["reason"] = "unsupported_event"
-        return result
-    if installation_id is None or repo is None:
+    if installation_id is None:
         result["reason"] = "missing_installation_or_repo"
         return result
+    if not _valid_webhook_header(installation_id, limit=255):
+        raise ValueError("Invalid GitHub webhook installation ID")
 
     session = get_db_session()
+    digest = hashlib.sha256(body).hexdigest()
+    preflight_validated = False
     try:
+        previous = _find_webhook_delivery(session, installation_id, delivery_id)
+        if previous is not None:
+            return _replay_webhook_delivery(previous, digest=digest, event_name=event_name)
         owner_scope = _resolve_owner_scope_for_installation(session=session, installation_id=installation_id)
-        if owner_scope is None:
+        repo_ref = _normalize_repo(repo)[0] if repo is not None else None
+        workspace = _webhook_workspace(session, owner_scope, repo_ref, installation_id)
+        # Avoid provider calls for already rejected admissions. Repeat these
+        # checks after acquiring serialization; these reads are only preflight.
+        if event_name in QUALIFYING_WEBHOOK_EVENTS and workspace is not None:
+            try:
+                ensure_not_quarantined(session, owner_scope=owner_scope, repo=repo_ref)
+            except ImportHistoryQuarantined:
+                pass
+            else:
+                if not ImportJobRepository(session).has_active_for_workspace(workspace.id):
+                    _preflight_repository_access(
+                        session=session, repo_ref=repo_ref, owner_scope=owner_scope,
+                        access_source_type="github_app_installation", access_source_ref=installation_id,
+                    )
+                    preflight_validated = True
+        session.rollback()
+        begin_admission(session)
+        lock_admission_key(session, f"installation:{installation_id}")
+        previous = _find_webhook_delivery(session, installation_id, delivery_id)
+        if previous is not None:
+            return _replay_webhook_delivery(previous, digest=digest, event_name=event_name)
+        installation = session.scalar(select(GitHubAppInstallation).where(
+            GitHubAppInstallation.installation_id == installation_id,
+        ).with_for_update())
+        current_owner = installation.owner_scope if installation else None
+        if current_owner != owner_scope:
+            raise ImportAdmissionChanged("GitHub installation binding changed during preflight; retry admission")
+        if owner_scope is not None:
+            lock_owner_admission(session, owner_scope)
+        workspace = _webhook_workspace(session, owner_scope, repo_ref, installation_id, lock=True)
+        job = None
+        queued_job = None
+        if event_name not in QUALIFYING_WEBHOOK_EVENTS:
+            result["reason"] = "unsupported_event"
+        elif repo_ref is None:
+            result["reason"] = "missing_installation_or_repo"
+        elif owner_scope is None:
             result["reason"] = "unresolved_owner_scope"
-            return result
-
-        repo_ref, repo_url = _normalize_repo(repo)
-        workspaces = WorkspaceRepository(session)
-        workspace = workspaces.get_by_repo_identity(owner_scope=owner_scope, repo_identity=repo_ref)
-        if workspace is None or workspace.access_source_type != "github_app_installation" or workspace.access_source_ref != installation_id:
-            result["reason"] = "unresolved_workspace"
-            result["owner_scope"] = owner_scope
-            return result
-
-        jobs = ImportJobRepository(session)
-        if jobs.has_active_for_workspace(workspace.id):
-            result["status"] = "ignored"
-            result["reason"] = "active_sync_exists"
-            result["workspace_slug"] = workspace.slug
-            result["owner_scope"] = owner_scope
-            return result
+        elif workspace is None:
+            result.update(reason="unresolved_workspace", owner_scope=owner_scope)
+        else:
+            result.update(workspace_slug=workspace.slug, owner_scope=owner_scope)
+            try:
+                validate_workspace_identity(workspace, owner_scope=owner_scope, repo=repo_ref)
+                ensure_not_quarantined(session, owner_scope=owner_scope, repo=repo_ref)
+                if not preflight_validated and not ImportJobRepository(session).has_active_for_workspace(workspace.id):
+                    raise ImportAdmissionChanged("Webhook admission changed during preflight; retry delivery")
+                job = _create_admitted_job(
+                    session, workspace=workspace, repo=repo_ref, mode="since_last_sync",
+                    sync_origin="webhook", trigger_event=event_name, trigger_delivery_id=delivery_id,
+                )
+            except ImportHistoryQuarantined:
+                result["reason"] = "import_history_quarantined"
+            except ActiveImportConflict:
+                result["reason"] = "active_sync_exists"
+            else:
+                queued_job = serialize_import_job(session=session, job=job)
+                result.update(status="queued", job_id=job.job_id,
+                              sync_origin=job.sync_origin, trigger_event=job.trigger_event)
+        session.add(GitHubWebhookDelivery(
+            installation_id=installation_id, delivery_id=delivery_id,
+            owner_scope=owner_scope, event_name=event_name, payload_sha256=digest,
+            disposition="queued" if job else str(result["reason"]),
+            job_id=job.job_id if job else None, response_json=dict(result),
+            processed_at=datetime.now(timezone.utc),
+        ))
+        session.commit()
+        if queued_job is not None:
+            return {**result, "queued_job": queued_job}
+        return result
     finally:
         session.close()
 
-    job = queue_github_import(
-        workspace_slug=workspace.slug,
-        repo=repo,
-        mode="since_last_sync",
-        owner_scope=owner_scope,
-        access_source_type="github_app_installation",
-        access_source_ref=installation_id,
-        sync_origin="webhook",
-        trigger_event=event_name,
-        trigger_delivery_id=delivery_id,
+
+def _valid_webhook_header(value: str | None, *, limit: int) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit and all(33 <= ord(char) <= 126 for char in value)
+
+
+def _find_webhook_delivery(session, installation_id, delivery_id):
+    return session.scalar(select(GitHubWebhookDelivery).where(
+        GitHubWebhookDelivery.installation_id == installation_id,
+        GitHubWebhookDelivery.delivery_id == delivery_id,
+    ))
+
+
+def _replay_webhook_delivery(delivery, *, digest, event_name):
+    if delivery.payload_sha256 != digest or delivery.event_name != event_name:
+        raise ValueError("GitHub webhook delivery identity conflicts with its recorded payload or event")
+    if not isinstance(delivery.response_json, dict):
+        raise ValueError("GitHub webhook delivery requires operator reconciliation: response snapshot missing")
+    # Scheduling instructions are process-local and must never be replayed,
+    # even if an imported/legacy response snapshot contains such a key.
+    return {key: value for key, value in delivery.response_json.items() if key != "queued_job"}
+
+
+def _webhook_workspace(session, owner_scope, repo_ref, installation_id, *, lock=False):
+    if owner_scope is None or repo_ref is None:
+        return None
+    workspace = WorkspaceRepository(session).get_by_repo_identity(
+        owner_scope=owner_scope, repo_identity=repo_ref,
     )
-    return {
-        **result,
-        "status": "queued",
-        "workspace_slug": job["workspace_slug"],
-        "owner_scope": owner_scope,
-        "job_id": job["job_id"],
-        "sync_origin": job.get("sync_origin"),
-        "trigger_event": job.get("trigger_event"),
-        "queued_job": job,
-    }
+    if workspace is not None and lock:
+        session.refresh(workspace, with_for_update=True)
+    if workspace is not None and (
+        workspace.access_source_type == "github_app_installation"
+        and workspace.access_source_ref == installation_id
+    ):
+        return workspace
+    return None
 
 
 def serialize_import_job(*, session, job) -> dict[str, int | str | None]:
@@ -772,24 +933,9 @@ def serialize_import_job(*, session, job) -> dict[str, int | str | None]:
 
 
 def _normalize_repo(repo: str) -> tuple[str, str]:
-    value = repo.strip()
-    if value.startswith("http://") or value.startswith("https://"):
-        parsed = urlparse(value)
-        if parsed.netloc not in {"github.com", "www.github.com"}:
-            raise ValueError("Only public GitHub repositories are supported")
-        parts = [part for part in parsed.path.split("/") if part]
-        if len(parts) < 2:
-            raise ValueError("Repository URL must include owner and repo")
-        owner, name = parts[0], parts[1]
-    else:
-        parts = [part for part in value.strip("/").split("/") if part]
-        if len(parts) != 2:
-            raise ValueError("Repository must use owner/repo format")
-        owner, name = parts[0], parts[1]
-
-    if name.endswith(".git"):
-        name = name[:-4]
-    repo_ref = f"{owner}/{name}"
+    repo_ref = canonical_github_repository(repo)
+    if repo_ref is None:
+        raise ValueError("Repository must use an unambiguous GitHub owner/repo identity")
     return repo_ref, f"https://github.com/{repo_ref}"
 
 
@@ -807,10 +953,8 @@ def _resolve_workspace(
         workspace = workspaces.get_by_slug(workspace_slug)
         if workspace is None:
             raise ValueError(f"Workspace not found: {workspace_slug}")
-        if workspace.repo_url and workspace.repo_url != repo_url:
-            raise ValueError(
-                f"Workspace {workspace_slug} is already linked to {workspace.repo_url} and cannot import {repo_ref}"
-            )
+        workspaces.session.refresh(workspace, with_for_update=True)
+        validate_workspace_identity(workspace, owner_scope=owner_scope, repo=repo_ref)
         return workspaces.bind_access_source(
             workspace,
             owner_scope=workspace.owner_scope or owner_scope,
@@ -821,6 +965,8 @@ def _resolve_workspace(
 
     existing = workspaces.get_by_repo_identity(owner_scope=owner_scope, repo_identity=repo_ref)
     if existing is not None:
+        workspaces.session.refresh(existing, with_for_update=True)
+        validate_workspace_identity(existing, owner_scope=owner_scope, repo=repo_ref)
         return workspaces.bind_access_source(
             existing,
             owner_scope=owner_scope,
@@ -832,6 +978,8 @@ def _resolve_workspace(
     slug = _workspace_slug(repo_ref, owner_scope=owner_scope)
     existing_by_slug = workspaces.get_by_slug(slug)
     if existing_by_slug is not None:
+        workspaces.session.refresh(existing_by_slug, with_for_update=True)
+        validate_workspace_identity(existing_by_slug, owner_scope=owner_scope, repo=repo_ref)
         return workspaces.bind_access_source(
             existing_by_slug,
             owner_scope=owner_scope,
@@ -956,12 +1104,18 @@ def _access_source_label(access_source_type: str, access_source_ref: str | None)
 
 def _extract_installation_id(payload: dict) -> str | None:
     installation = payload.get("installation") or {}
+    if not isinstance(installation, dict):
+        raise ValueError("GitHub webhook installation must be an object")
     installation_id = installation.get("id")
+    if installation_id is not None and (isinstance(installation_id, bool) or not isinstance(installation_id, (str, int))):
+        raise ValueError("Invalid GitHub webhook installation ID")
     return str(installation_id) if installation_id is not None else None
 
 
 def _extract_repo_full_name(payload: dict) -> str | None:
     repository = payload.get("repository") or {}
+    if not isinstance(repository, dict):
+        raise ValueError("GitHub webhook repository must be an object")
     full_name = repository.get("full_name")
     return str(full_name) if full_name else None
 
@@ -1064,7 +1218,7 @@ def _validate_private_access_source(
             f"Private repository access source is not configured for {repo_ref}.",
             failure_category="credential_required",
         )
-    if record.repo_identity != repo_ref:
+    if canonical_github_repository(record.repo_identity) != canonical_github_repository(repo_ref):
         raise RepositoryAccessError(
             f"Private repository source {record.source_ref} is not authorized for {repo_ref}.",
             failure_category="authorization_failed",

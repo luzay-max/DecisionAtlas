@@ -60,5 +60,14 @@ jobs:
         working-directory: services/engine
         run: uv run pytest -q tests/db/test_ubuntu_postgres17_integration.py
 
+      - name: Create isolated synthetic import admission database
+        run: docker exec "${{ job.services.pg.id }}" psql -v ON_ERROR_STOP=1 -U b04_ci -d b04_ci -c 'CREATE DATABASE b07_admission_ci'
+
+      - name: Verify import admission transactions and redelivery on PostgreSQL 17
+        working-directory: services/engine
+        env:
+          DECISIONATLAS_ADMISSION_PG17_CI_URL: postgresql+psycopg://b04_ci:b04-ephemeral-ci-only@localhost:5432/b07_admission_ci
+        run: uv run pytest -q tests/test_import_admission_pg17.py
+
       # This test explicitly rejects the unapproved #34 F06b tables/columns.
       # No production credentials, real repository sources, or dump artifacts.

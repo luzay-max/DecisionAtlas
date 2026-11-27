@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import Workspace
@@ -26,11 +26,14 @@ class WorkspaceRepository:
         stmt = select(Workspace).where(
             Workspace.owner_scope == owner_scope,
             or_(
-                Workspace.repo_identity == repo_identity,
-                Workspace.repo_identity.is_(None) & (Workspace.repo_url == f"https://github.com/{repo_identity}"),
+                func.lower(Workspace.repo_identity) == repo_identity.lower(),
+                Workspace.repo_identity.is_(None) & (func.lower(Workspace.repo_url) == f"https://github.com/{repo_identity.lower()}"),
             ),
         )
-        return self.session.scalar(stmt)
+        matches = list(self.session.scalars(stmt.limit(2)))
+        if len(matches) > 1:
+            raise ValueError("Repository URL identity matches multiple workspaces; operator reconciliation is required")
+        return matches[0] if matches else None
 
     def create(
         self,

@@ -60,7 +60,7 @@ class ImportJobRepository:
             select(ImportJob)
             .where(
                 ImportJob.workspace_id == workspace_id,
-                ImportJob.repo == repo,
+                func.lower(ImportJob.repo) == repo.lower(),
                 ImportJob.status == "succeeded",
             )
             .order_by(ImportJob.finished_at.desc(), ImportJob.id.desc())
