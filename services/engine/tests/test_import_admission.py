@@ -126,6 +126,54 @@ def test_manual_api_quarantine_returns_explicit_conflict_without_schedule(databa
     assert scheduled == []
 
 
+def test_legacy_executor_and_repository_cannot_start_new_protocol_job(database, monkeypatch):
+    queued = manual()
+    with Session(database) as session:
+        job = session.scalar(select(ImportJob))
+        job.protocol_version = "b07-v1"
+        session.commit()
+        with pytest.raises(ValueError, match="Legacy executor"):
+            ImportJobRepository(session).mark_running(job.job_id)
+    def forbidden(*args, **kwargs):
+        pytest.fail("legacy execution must not call providers for a new-protocol job")
+    monkeypatch.setattr(import_jobs, "GitHubImporter", forbidden)
+    result = import_jobs.run_github_import(job_id=queued["job_id"], workspace_slug=queued["workspace_slug"], repo="org/repo")
+    assert result["status"] == "queued" and result["started_at"] is None
+
+
+@pytest.mark.parametrize("status", ["pause_requested", "retry_wait", "manual_intervention"])
+def test_unresolved_new_protocol_job_blocks_legacy_readmission(database, status):
+    manual()
+    with Session(database) as session:
+        job = session.scalar(select(ImportJob))
+        job.protocol_version = "b07-v1"
+        job.status = status
+        session.commit()
+    with pytest.raises(import_jobs.ActiveImportConflict):
+        manual()
+    assert counts(database) == (1, 0)
+
+
+@pytest.mark.parametrize("method,kwargs", [
+    ("update_stage", {"stage": "unsafe"}),
+    ("merge_summary", {"summary_json": {"unsafe": True}}),
+    ("mark_paused", {}), ("mark_resumed", {}),
+    ("mark_succeeded", {"imported_count": 1}),
+    ("mark_failed", {"error_message": "unsafe", "stage": "unsafe", "failure_category": "unsafe"}),
+    ("mark_interrupted_offline", {"older_than": datetime.now(timezone.utc),
+                                  "expected_snapshot": "unsafe", "workers_stopped": True}),
+])
+def test_legacy_mutators_refuse_new_protocol_metadata(database, method, kwargs):
+    queued = manual()
+    with Session(database) as session:
+        job = session.scalar(select(ImportJob))
+        job.protocol_version = "b07-v1"
+        session.commit()
+        with pytest.raises(ValueError, match="Legacy executor"):
+            getattr(ImportJobRepository(session), method)(queued["job_id"], **kwargs)
+        assert job.status == "queued" and job.summary_json.get("stage") == "queued"
+
+
 def test_webhook_replays_original_snapshot_after_completion_and_binding_change(database):
     first = import_jobs.handle_github_webhook(**delivery())
     snapshot = {key: value for key, value in first.items() if key != "queued_job"}

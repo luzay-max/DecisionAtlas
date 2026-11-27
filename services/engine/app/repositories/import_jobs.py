@@ -8,6 +8,7 @@ from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 ACTIVE_IMPORT_STATUSES = ("queued", "running", "paused")
+BLOCKING_IMPORT_STATUSES = ACTIVE_IMPORT_STATUSES + ("pause_requested", "retry_wait", "manual_intervention")
 
 from app.db.models import ImportJob
 
@@ -79,7 +80,7 @@ class ImportJobRepository:
     def has_active_for_workspace(self, workspace_id: int) -> bool:
         stmt = select(ImportJob).where(
             ImportJob.workspace_id == workspace_id,
-            ImportJob.status.in_(ACTIVE_IMPORT_STATUSES),
+            ImportJob.status.in_(BLOCKING_IMPORT_STATUSES),
         )
         return self.session.scalar(stmt) is not None
 
@@ -88,7 +89,7 @@ class ImportJobRepository:
             select(ImportJob)
             .where(
                 ImportJob.workspace_id == workspace_id,
-                ImportJob.status.in_(ACTIVE_IMPORT_STATUSES),
+                ImportJob.status.in_(BLOCKING_IMPORT_STATUSES),
             )
             .order_by(ImportJob.created_at.desc(), ImportJob.id.desc())
         )
@@ -103,7 +104,8 @@ class ImportJobRepository:
         summary["stage"] = stage
         result = self.session.execute(
             update(ImportJob)
-            .where(ImportJob.job_id == job_id, ImportJob.status == "queued")
+            .where(ImportJob.job_id == job_id, ImportJob.status == "queued",
+                   ImportJob.protocol_version == "legacy")
             .values(
                 status="running",
                 started_at=datetime.now(UTC),
@@ -146,7 +148,8 @@ class ImportJobRepository:
         summary["stage"] = "completed"
         result = self.session.execute(
             update(ImportJob)
-            .where(ImportJob.job_id == job_id, ImportJob.status == "running")
+            .where(ImportJob.job_id == job_id, ImportJob.status == "running",
+                   ImportJob.protocol_version == "legacy")
             .values(
                 status="succeeded", imported_count=imported_count,
                 summary_json=summary, finished_at=datetime.now(UTC),
@@ -173,7 +176,8 @@ class ImportJobRepository:
         summary["failure_category"] = failure_category
         result = self.session.execute(
             update(ImportJob)
-            .where(ImportJob.job_id == job_id, ImportJob.status.in_(ACTIVE_IMPORT_STATUSES))
+            .where(ImportJob.job_id == job_id, ImportJob.status.in_(ACTIVE_IMPORT_STATUSES),
+                   ImportJob.protocol_version == "legacy")
             .values(
                 status="failed", error_message=error_message,
                 summary_json=summary, finished_at=datetime.now(UTC),
@@ -193,7 +197,8 @@ class ImportJobRepository:
         # Only update a still-active job, never resurrect a terminal one.
         result = self.session.execute(
             update(ImportJob)
-            .where(ImportJob.job_id == job_id, ImportJob.status.in_(("queued", "running")))
+            .where(ImportJob.job_id == job_id, ImportJob.status.in_(("queued", "running")),
+                   ImportJob.protocol_version == "legacy")
             .values(status="paused")
         )
         self.session.refresh(job)
@@ -209,7 +214,8 @@ class ImportJobRepository:
         # started_at value must not decide the state of a concurrent resume.
         result = self.session.execute(
             update(ImportJob)
-            .where(ImportJob.job_id == job_id, ImportJob.status == "paused")
+            .where(ImportJob.job_id == job_id, ImportJob.status == "paused",
+                   ImportJob.protocol_version == "legacy")
             .values(
                 status=case(
                     (ImportJob.started_at.is_(None), "queued"),
@@ -231,6 +237,7 @@ class ImportJobRepository:
         cutoff = _database_utc(older_than)
         stmt = select(ImportJob).where(
             ImportJob.status.in_(ACTIVE_IMPORT_STATUSES),
+            ImportJob.protocol_version == "legacy",
             func.coalesce(ImportJob.started_at, ImportJob.created_at) <= cutoff,
         )
         if job_id is not None:
@@ -284,6 +291,7 @@ class ImportJobRepository:
             update(ImportJob)
             .where(
                 ImportJob.job_id == job_id,
+                ImportJob.protocol_version == "legacy",
                 ImportJob.status == job.status,
                 started_predicate,
                 # Do not compare SQLite CURRENT_TIMESTAMP-created values by
@@ -312,6 +320,8 @@ class ImportJobRepository:
         job = self.get_by_job_id(job_id)
         if job is None:
             raise ValueError(f"Import job not found: {job_id}")
+        if job.protocol_version != "legacy":
+            raise ValueError("Legacy executor cannot mutate a new-protocol import job")
         return job
 
 

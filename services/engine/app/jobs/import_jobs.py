@@ -219,11 +219,17 @@ def run_github_import(*, job_id: str, workspace_slug: str, repo: str, mode: str 
         if job is None:
             raise ValueError(f"Import job not found: {job_id}")
 
+        if job.protocol_version != "legacy":
+            # New-protocol execution requires fenced domain writes and cutover.
+            return serialize_import_job(session=session, job=job)
+
         # A queued job may be paused before FastAPI starts its background
         # task. Wait without holding a DB transaction. A concurrent second
         # worker must not restart or fail an already-claimed/terminal job.
         while True:
             session.refresh(job)
+            if job.protocol_version != "legacy":
+                return serialize_import_job(session=session, job=job)
             if job.status == "paused" and job.started_at is None:
                 session.rollback()
                 time.sleep(0.2)
