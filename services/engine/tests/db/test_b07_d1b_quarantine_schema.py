@@ -38,7 +38,10 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
         unknown = Workspace(
             slug="d1b-unknown", name="Unknown identity", owner_scope="scope-wide",
         )
-        session.add_all([first, second, unknown])
+        conflicting = Workspace(
+            slug="d1b-conflicting", name="Conflicting legacy jobs", owner_scope="scope-conflict",
+        )
+        session.add_all([first, second, unknown, conflicting])
         session.flush()
         first_workspace_id = first.id
         session.execute(
@@ -63,6 +66,16 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
                     "workspace_id": unknown.id,
                     "repo": "https://gitlab.example/acme/private",
                 },
+                {
+                    "job_id": "d1b-conflicting-one",
+                    "workspace_id": conflicting.id,
+                    "repo": "acme/repo-one",
+                },
+                {
+                    "job_id": "d1b-conflicting-two",
+                    "workspace_id": conflicting.id,
+                    "repo": "acme/repo-two",
+                },
             ],
         )
         session.add(
@@ -73,6 +86,7 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
                 account_type="Organization",
             )
         )
+        first_workspace_id = first.id
         session.commit()
 
     command.upgrade(config, "head")
@@ -84,6 +98,13 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
             )
         ).mappings().all()
         assert [dict(row) for row in quarantines] == [
+            {
+                "owner_scope": "scope-conflict",
+                "scope_kind": "owner_scope",
+                "canonical_repo_key": None,
+                "status": "active",
+                "reason_code": "legacy_history_unverified",
+            },
             {
                 "owner_scope": "scope-repo",
                 "scope_kind": "repository",
@@ -101,7 +122,26 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
         ]
         assert connection.scalar(
             text("SELECT COUNT(*) FROM import_jobs WHERE protocol_version='legacy'")
-        ) == 3
+        ) == 5
+        historical_jobs = connection.execute(
+            text("SELECT job_id, repo FROM import_jobs ORDER BY job_id")
+        ).all()
+        assert historical_jobs == [
+            ("d1b-conflicting-one", "acme/repo-one"),
+            ("d1b-conflicting-two", "acme/repo-two"),
+            ("d1b-legacy-one", "https://github.com/acme/decisionatlas.git"),
+            ("d1b-legacy-two", "ACME/DECISIONATLAS"),
+            ("d1b-legacy-unknown", "https://gitlab.example/acme/private"),
+        ]
+        workspace_identities = connection.execute(
+            text("SELECT slug, repo_identity FROM workspaces ORDER BY slug")
+        ).all()
+        assert workspace_identities == [
+            ("d1b-conflicting", None),
+            ("d1b-first", "Acme/DecisionAtlas"),
+            ("d1b-second", None),
+            ("d1b-unknown", None),
+        ]
         assert connection.scalar(
             text("SELECT COUNT(*) FROM github_app_installations WHERE installation_id='9001'")
         ) == 1
@@ -109,6 +149,27 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
         assert {"import_history_quarantines", "github_webhook_deliveries"}.issubset(tables)
         indexes = {item["name"] for item in inspect(connection).get_indexes("github_app_installations")}
         assert "uq_github_app_installations_installation_id" in indexes
+
+    for invalid_scope in ("", " scope-padded "):
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO github_app_installations (owner_scope, installation_id) "
+                        "VALUES (:owner_scope, 'invalid-scope-installation')"
+                    ),
+                    {"owner_scope": invalid_scope},
+                )
+    for invalid_id in ("", " 9003 "):
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO github_app_installations (owner_scope, installation_id) "
+                        "VALUES ('scope-repo', :installation_id)"
+                    ),
+                    {"installation_id": invalid_id},
+                )
 
     with Session(engine) as session:
         session.execute(
@@ -126,8 +187,8 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
             connection.execute(
                 text(
                     "INSERT INTO github_webhook_deliveries "
-                    "(installation_id, delivery_id, event_name, payload_sha256, disposition) "
-                    "VALUES ('9001', 'delivery-1', 'push', :digest, 'quarantined')"
+                    "(installation_id, delivery_id, owner_scope, event_name, payload_sha256, disposition) "
+                    "VALUES ('9001', 'delivery-1', 'scope-repo', 'push', :digest, 'quarantined')"
                 ),
                 {"digest": "a" * 64},
             )
@@ -137,8 +198,8 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
             connection.execute(
                 text(
                     "INSERT INTO github_webhook_deliveries "
-                    "(installation_id, delivery_id, event_name, payload_sha256, disposition) "
-                    "VALUES ('9001', 'delivery-1', 'push', :digest, 'quarantined')"
+                    "(installation_id, delivery_id, owner_scope, event_name, payload_sha256, disposition) "
+                    "VALUES ('9001', 'delivery-1', 'scope-repo', 'push', :digest, 'quarantined')"
                 ),
                 {"digest": "b" * 64},
             )
@@ -148,8 +209,8 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
             connection.execute(
                 text(
                     "INSERT INTO github_webhook_deliveries "
-                    "(installation_id, delivery_id, event_name, payload_sha256, disposition) "
-                    "VALUES ('9001', 'delivery-2', 'push', 'short', 'quarantined')"
+                    "(installation_id, delivery_id, owner_scope, event_name, payload_sha256, disposition) "
+                    "VALUES ('9001', 'delivery-2', 'scope-repo', 'push', 'short', 'quarantined')"
                 )
             )
 
@@ -158,8 +219,8 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
             connection.execute(
                 text(
                     "INSERT INTO github_webhook_deliveries "
-                    "(installation_id, delivery_id, event_name, payload_sha256, disposition) "
-                    "VALUES ('9001', '', 'push', :digest, 'quarantined')"
+                    "(installation_id, delivery_id, owner_scope, event_name, payload_sha256, disposition) "
+                    "VALUES ('9001', '', 'scope-repo', 'push', :digest, 'quarantined')"
                 ),
                 {"digest": "a" * 64},
             )
@@ -169,8 +230,19 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
             connection.execute(
                 text(
                     "INSERT INTO github_webhook_deliveries "
-                    "(installation_id, delivery_id, event_name, payload_sha256, disposition) "
-                    "VALUES ('9001', 'delivery-3', 'push', :digest, 'quarantined')"
+                    "(installation_id, delivery_id, owner_scope, event_name, payload_sha256, disposition) "
+                    "VALUES ('9001', 'delivery-padded', ' scope-repo ', 'push', :digest, 'ignored')"
+                ),
+                {"digest": "a" * 64},
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO github_webhook_deliveries "
+                    "(installation_id, delivery_id, owner_scope, event_name, payload_sha256, disposition) "
+                    "VALUES ('9001', 'delivery-3', 'scope-repo', 'push', :digest, 'quarantined')"
                 ),
                 {"digest": "A" * 64},
             )
@@ -237,6 +309,34 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
                 )
             )
 
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_history_quarantines "
+                    "(owner_scope, scope_kind, canonical_repo_key, status, reason_code) "
+                    "VALUES (' scope-repo ', 'repository', 'acme/other', 'active', 'padded-scope')"
+                )
+            )
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_history_quarantines "
+                    "(owner_scope, scope_kind, canonical_repo_key, status, reason_code) "
+                    "VALUES ('scope-repo', 'repository', ' ACME/OTHER ', 'active', 'padded-key')"
+                )
+            )
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_history_quarantines "
+                    "(owner_scope, scope_kind, canonical_repo_key, status, reason_code) "
+                    "VALUES ('scope-repo', 'repository', '*', 'active', 'reserved-wildcard')"
+                )
+            )
+
     # Clearance requires operator identity, time and a non-empty rationale.
     with pytest.raises(IntegrityError):
         with engine.begin() as connection:
@@ -286,10 +386,18 @@ def test_d1b_backfills_repository_and_scope_quarantines_and_preserves_history(
         assert "github_webhook_deliveries" not in tables
         assert connection.scalar(
             text("SELECT COUNT(*) FROM import_jobs WHERE protocol_version='legacy'")
-        ) == 3
+        ) == 5
         assert connection.scalar(
             text("SELECT COUNT(*) FROM github_app_installations WHERE installation_id='9001'")
         ) == 1
+        remaining_checks = {
+            item["name"]
+            for item in inspect(connection).get_check_constraints("github_app_installations")
+        }
+        assert not {
+            "ck_github_app_installations_owner_scope",
+            "ck_github_app_installations_installation_id",
+        } & remaining_checks
     engine.dispose()
 
 
@@ -309,8 +417,10 @@ def test_d1b_migration_fails_closed_on_duplicate_installation_ids(
         )
         session.commit()
 
-    with pytest.raises(RuntimeError, match="duplicate GitHub installation_id"):
+    with pytest.raises(RuntimeError, match="duplicate GitHub installation_id") as exc_info:
         command.upgrade(config, "head")
+    assert "scope-a" in str(exc_info.value)
+    assert "scope-b" in str(exc_info.value)
 
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
@@ -360,6 +470,32 @@ def test_d1b_migration_fails_closed_when_legacy_owner_scope_is_unresolved(
 
 
 
+@pytest.mark.parametrize("owner_scope", ["", " scope-padded "])
+def test_d1b_migration_fails_closed_on_empty_or_padded_installation_owner_scope(
+    tmp_path: Path, monkeypatch, owner_scope: str
+) -> None:
+    url = f"sqlite:///{tmp_path / 'd1b-invalid-installation-owner.db'}"
+    config = _config_for(url, monkeypatch)
+    command.upgrade(config, "0013_import_job_lifecycle")
+    engine = create_engine(url)
+    with Session(engine) as session:
+        session.add(
+            GitHubAppInstallation(owner_scope=owner_scope, installation_id="9002")
+        )
+        session.commit()
+
+    with pytest.raises(RuntimeError, match="empty or padded owner_scope"):
+        command.upgrade(config, "head")
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0013_import_job_lifecycle"
+        )
+        tables = set(inspect(connection).get_table_names())
+        assert "import_history_quarantines" not in tables
+        assert "github_webhook_deliveries" not in tables
+    engine.dispose()
+
+
 def test_d1b_migration_fails_closed_on_empty_installation_identity(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -399,6 +535,41 @@ def test_d1b_migration_fails_closed_when_legacy_workspace_is_missing(
                 "'full', 'queued', 'manual', 0)"
             )
         )
+
+    with pytest.raises(RuntimeError, match="unresolved workspace/owner scope"):
+        command.upgrade(config, "head")
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0013_import_job_lifecycle"
+        )
+    engine.dispose()
+
+
+
+def test_d1b_migration_fails_closed_on_padded_owner_scope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    url = f"sqlite:///{tmp_path / 'd1b-padded-owner-scope.db'}"
+    config = _config_for(url, monkeypatch)
+    command.upgrade(config, "0013_import_job_lifecycle")
+    engine = create_engine(url)
+    with Session(engine) as session:
+        workspace = Workspace(
+            slug="d1b-padded-owner", name="Padded owner scope",
+            owner_scope=" scope-padded ",
+        )
+        session.add(workspace)
+        session.flush()
+        session.execute(
+            text(
+                "INSERT INTO import_jobs "
+                "(job_id, workspace_id, repo, mode, status, sync_origin, imported_count) "
+                "VALUES ('d1b-padded-owner-job', :workspace_id, 'acme/repo', "
+                "'full', 'queued', 'manual', 0)"
+            ),
+            {"workspace_id": workspace.id},
+        )
+        session.commit()
 
     with pytest.raises(RuntimeError, match="unresolved workspace/owner scope"):
         command.upgrade(config, "head")

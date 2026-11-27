@@ -22,29 +22,50 @@ depends_on = None
 
 
 def _preflight(bind: sa.Connection) -> list[dict[str, Any]]:
-    invalid_installations = bind.execute(
-        sa.text(
-            "SELECT id FROM github_app_installations "
-            "WHERE installation_id IS NULL OR length(trim(installation_id)) = 0 "
-            "OR installation_id <> trim(installation_id)"
+    installation_rows = bind.execute(
+        sa.text("SELECT id, installation_id, owner_scope FROM github_app_installations")
+    ).mappings().all()
+    invalid_installation_scopes = [
+        row["id"]
+        for row in installation_rows
+        if row["owner_scope"] is None
+        or not str(row["owner_scope"]).strip()
+        or str(row["owner_scope"]) != str(row["owner_scope"]).strip()
+    ]
+    if invalid_installation_scopes:
+        raise RuntimeError(
+            "B07-D1b migration blocked: GitHub installations have empty or padded owner_scope "
+            f"values on rows: {', '.join(str(value) for value in invalid_installation_scopes)}"
         )
-    ).scalars().all()
+
+    invalid_installations = [
+        row["id"]
+        for row in installation_rows
+        if row["installation_id"] is None
+        or not str(row["installation_id"]).strip()
+        or str(row["installation_id"]) != str(row["installation_id"]).strip()
+    ]
     if invalid_installations:
         raise RuntimeError(
             "B07-D1b migration blocked: GitHub installations have empty or padded installation_id "
             f"values on rows: {', '.join(str(value) for value in invalid_installations)}"
         )
 
-    duplicates = bind.execute(
-        sa.text(
-            "SELECT installation_id, COUNT(*) AS row_count "
-            "FROM github_app_installations "
-            "GROUP BY installation_id HAVING COUNT(*) > 1"
-        )
-    ).mappings().all()
+    installations_by_id: dict[str, list[dict[str, Any]]] = {}
+    for row in installation_rows:
+        installations_by_id.setdefault(str(row["installation_id"]), []).append(dict(row))
+    duplicates = {
+        installation_id: rows
+        for installation_id, rows in installations_by_id.items()
+        if len(rows) > 1
+    }
     if duplicates:
-        details = ", ".join(
-            f"{row['installation_id']} ({row['row_count']} rows)" for row in duplicates
+        details = "; ".join(
+            f"{installation_id}: "
+            + ", ".join(
+                f"row={row['id']} owner_scope={row['owner_scope']!r}" for row in rows
+            )
+            for installation_id, rows in sorted(duplicates.items())
         )
         raise RuntimeError(
             "B07-D1b migration blocked: duplicate GitHub installation_id values "
@@ -67,6 +88,7 @@ def _preflight(bind: sa.Connection) -> list[dict[str, Any]]:
         if row["workspace_id"] is None
         or row["owner_scope"] is None
         or not str(row["owner_scope"]).strip()
+        or str(row["owner_scope"]) != str(row["owner_scope"]).strip()
     ]
     if unresolved:
         raise RuntimeError(
@@ -78,6 +100,19 @@ def _preflight(bind: sa.Connection) -> list[dict[str, Any]]:
 
 def upgrade() -> None:
     bind = op.get_bind()
+    # Freeze the identity/history inputs for the duration of preflight and
+    # backfill. PostgreSQL SHARE locks block concurrent DML; SQLite IMMEDIATE
+    # acquires its writer reservation before the first read.
+    if bind.dialect.name == "postgresql":
+        bind.execute(
+            sa.text(
+                "LOCK TABLE import_jobs, workspaces, github_app_installations "
+                "IN SHARE MODE"
+            )
+        )
+    elif bind.dialect.name == "sqlite":
+        bind.exec_driver_sql("BEGIN IMMEDIATE")
+
     legacy_rows = _preflight(bind)
 
     op.create_table(
@@ -94,18 +129,20 @@ def upgrade() -> None:
         sa.Column("cleared_by", sa.String(length=255), nullable=True),
         sa.Column("clearance_rationale", sa.Text(), nullable=True),
         sa.CheckConstraint(
-            "length(trim(owner_scope)) > 0",
+            "length(trim(owner_scope)) > 0 AND owner_scope = trim(owner_scope)",
             name="ck_import_history_quarantine_owner_scope",
         ),
         sa.CheckConstraint(
             "(scope_kind = 'repository' AND canonical_repo_key IS NOT NULL "
             "AND length(trim(canonical_repo_key)) > 0 "
-            "AND canonical_repo_key = lower(canonical_repo_key)) OR "
+            "AND canonical_repo_key = trim(canonical_repo_key) "
+            "AND canonical_repo_key = lower(canonical_repo_key) "
+            "AND canonical_repo_key NOT LIKE '%*%') OR "
             "(scope_kind = 'owner_scope' AND canonical_repo_key IS NULL)",
             name="ck_import_history_quarantine_scope_key",
         ),
         sa.CheckConstraint(
-            "length(trim(reason_code)) > 0",
+            "length(trim(reason_code)) > 0 AND reason_code = trim(reason_code)",
             name="ck_import_history_quarantine_reason_code",
         ),
         sa.CheckConstraint(
@@ -215,6 +252,18 @@ def upgrade() -> None:
             ],
         )
 
+    # The installation's owner scope is an authoritative routing identity.
+    # Reject malformed legacy values above and prevent new ones at the DB layer.
+    with op.batch_alter_table("github_app_installations") as batch_op:
+        batch_op.create_check_constraint(
+            "ck_github_app_installations_owner_scope",
+            "length(trim(owner_scope)) > 0 AND owner_scope = trim(owner_scope)",
+        )
+        batch_op.create_check_constraint(
+            "ck_github_app_installations_installation_id",
+            "length(trim(installation_id)) > 0 AND installation_id = trim(installation_id)",
+        )
+
     # Installation IDs are platform-global identities. The preflight above
     # prevents arbitrary selection/merging before this unique constraint.
     op.create_index(
@@ -229,7 +278,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("installation_id", sa.String(length=255), nullable=False),
         sa.Column("delivery_id", sa.String(length=255), nullable=False),
-        sa.Column("owner_scope", sa.String(length=120), nullable=True),
+        sa.Column("owner_scope", sa.String(length=120), nullable=False),
         sa.Column("event_name", sa.String(length=100), nullable=False),
         sa.Column("payload_sha256", sa.String(length=64), nullable=False),
         sa.Column("disposition", sa.String(length=40), nullable=False),
@@ -247,23 +296,25 @@ def upgrade() -> None:
             name="ck_github_webhook_delivery_installation_id",
         ),
         sa.CheckConstraint(
-            "length(trim(delivery_id)) > 0",
+            "length(trim(delivery_id)) > 0 AND delivery_id = trim(delivery_id)",
             name="ck_github_webhook_delivery_delivery_id",
         ),
         sa.CheckConstraint(
-            "owner_scope IS NULL OR length(trim(owner_scope)) > 0",
+            "length(trim(owner_scope)) > 0 AND owner_scope = trim(owner_scope)",
             name="ck_github_webhook_delivery_owner_scope",
         ),
         sa.CheckConstraint(
-            "length(trim(event_name)) > 0",
+            "length(trim(event_name)) > 0 AND event_name = trim(event_name)",
             name="ck_github_webhook_delivery_event_name",
         ),
         sa.CheckConstraint(
-            "length(trim(disposition)) > 0",
+            "length(trim(disposition)) > 0 AND disposition = trim(disposition)",
             name="ck_github_webhook_delivery_disposition",
         ),
         sa.CheckConstraint(
-            "length(payload_sha256) = 64 AND payload_sha256 = lower(payload_sha256)",
+            "length(payload_sha256) = 64 "
+            "AND payload_sha256 = lower(payload_sha256) "
+            "AND payload_sha256 = trim(payload_sha256)",
             name="ck_github_webhook_delivery_payload_sha256_length",
         ),
         sa.UniqueConstraint(
@@ -285,6 +336,15 @@ def downgrade() -> None:
         "uq_github_app_installations_installation_id",
         table_name="github_app_installations",
     )
+    with op.batch_alter_table("github_app_installations") as batch_op:
+        batch_op.drop_constraint(
+            "ck_github_app_installations_installation_id",
+            type_="check",
+        )
+        batch_op.drop_constraint(
+            "ck_github_app_installations_owner_scope",
+            type_="check",
+        )
     op.drop_index(
         "ix_import_history_quarantine_lookup",
         table_name="import_history_quarantines",
