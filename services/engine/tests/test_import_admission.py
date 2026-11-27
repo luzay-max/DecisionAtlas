@@ -333,7 +333,7 @@ def test_existing_receipt_without_snapshot_requires_reconciliation(database):
     request = delivery()
     with Session(database) as session:
         session.add(GitHubWebhookDelivery(
-            installation_id="12345", delivery_id="delivery-1", event_name="push",
+            installation_id="12345", delivery_id="delivery-1", event_name="push", owner_scope="local-default",
             payload_sha256=hashlib.sha256(request["body"]).hexdigest(), disposition="ignored",
         ))
         session.commit()
@@ -429,8 +429,8 @@ def test_webhook_response_migration_preserves_legacy_receipts_and_downgrades(tmp
     from sqlalchemy import text
     with engine.begin() as connection:
         connection.execute(text("INSERT INTO github_webhook_deliveries "
-                                "(installation_id,delivery_id,event_name,payload_sha256,disposition) "
-                                "VALUES ('12345','old','push',:digest,'ignored')"), {"digest": "0" * 64})
+                                "(installation_id,delivery_id,owner_scope,event_name,payload_sha256,disposition) "
+                                "VALUES ('12345','old','local-default','push',:digest,'ignored')"), {"digest": "0" * 64})
     command.upgrade(cfg, "head")
     with Session(engine) as session:
         receipt = session.scalar(select(GitHubWebhookDelivery))
