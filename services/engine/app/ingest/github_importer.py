@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import asdict
 from datetime import UTC, datetime
 import hashlib
 import re
@@ -13,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from app.ingest.github_client import GitHubClient, GitHubIncompleteCoverageError
 from app.ingest.github_document_selection import classify_repository_document, select_high_signal_repository_documents
-from app.ingest.github_types import GitHubImportResult
+from app.ingest.github_types import GitHubArtifactPayload, GitHubImportResult
+from app.ingest.prepared_import import PreparedArtifact, PreparedImport, canonical_json
 from app.repositories.artifacts import ArtifactRepository
 from app.repositories.workspaces import WorkspaceRepository
 
@@ -55,7 +57,36 @@ class GitHubImporter:
         since: datetime | None = None,
         progress_callback: Callable[[int], None] | None = None,
     ) -> GitHubImportResult:
-        workspace = self.workspaces.get_by_slug(workspace_slug)
+        # The original workspace query autoflushed caller work. Keep that
+        # contract here; the new preparation-only entry point never flushes.
+        if self.session.autoflush:
+            self.session.flush()
+        prepared = self.prepare_repo(workspace_slug=workspace_slug, repo=repo, mode=mode, since=since)
+        # Preserve the original legacy transaction and callback contract.
+        if progress_callback:
+            progress_callback(0)
+        for count, artifact in enumerate(prepared.artifacts, start=1):
+            self.artifacts.upsert(**artifact.upsert_values(prepared.workspace_id))
+            if progress_callback:
+                progress_callback(count)
+        self.session.commit()
+        return prepared.result()
+
+    def prepare_repo(
+        self,
+        *,
+        workspace_slug: str,
+        repo: str,
+        mode: str = "full",
+        since: datetime | None = None,
+    ) -> PreparedImport:
+        """Fetch and validate a complete batch without publishing source rows.
+
+        The caller must close/rollback its read Session before a future fenced
+        publisher creates its own fresh transaction. No ORM instances escape.
+        """
+        with self.session.no_autoflush:
+            workspace = self.workspaces.get_by_slug(workspace_slug)
         if workspace is None:
             raise ValueError(f"Workspace not found: {workspace_slug}")
         if mode not in {"full", "since_last_sync"}:
@@ -157,19 +188,10 @@ class GitHubImporter:
                     if next_document is not None:
                         in_flight.add(executor.submit(fetch_doc, next_document))
 
-        # This is the last write-free checkpoint. The caller may wait for a
-        # paused job here, before any Artifact INSERT/UPDATE holds SQLite's
-        # single-writer lock. A zero count explicitly means "pre-write".
-        if progress_callback:
-            progress_callback(0)
-
-        # All sources are now locally fetched/validated. Persist Artifacts in
-        # one transaction, keeping the import-stage failure rollback guarantee.
-        total = 0
+        prepared = []
         artifact_counts = {"issue": 0, "pr": 0, "commit": 0, "doc": 0}
         for payload in issues + pulls + commits:
-            self.artifacts.upsert(
-                workspace_id=workspace.id,
+            prepared.append(PreparedArtifact.from_payload(GitHubArtifactPayload(
                 artifact_type=payload.artifact_type,
                 source_id=payload.source_id,
                 repo=payload.repo,
@@ -183,16 +205,12 @@ class GitHubImporter:
                     payload.content,
                     method="github_api",
                 ),
-            )
-            total += 1
+            )))
             artifact_counts[payload.artifact_type] += 1
-            if progress_callback:
-                progress_callback(total)
 
         for repository_file, signal_category, content in prefetched_documents:
             source_id = repository_file.path
-            self.artifacts.upsert(
-                workspace_id=workspace.id,
+            prepared.append(PreparedArtifact.from_payload(GitHubArtifactPayload(
                 artifact_type="doc",
                 source_id=source_id,
                 repo=repo,
@@ -216,21 +234,20 @@ class GitHubImporter:
                     content,
                     method="github_contents_api",
                 ),
-            )
-            total += 1
+            )))
             artifact_counts["doc"] += 1
-            if progress_callback:
-                progress_callback(total)
 
-        self.session.commit()
-        return GitHubImportResult(
-            imported_count=total,
+        result = GitHubImportResult(
+            imported_count=len(prepared),
             artifact_counts=artifact_counts,
             selected_document_count=len(selected_documents),
             imported_document_count=artifact_counts["doc"],
             skipped_document_counts=skipped_document_counts,
             selected_document_categories=dict(selected_document_categories),
         )
+        return PreparedImport(workspace.id, workspace.owner_scope, repo, mode,
+                              effective_since.isoformat() if effective_since is not None else None,
+                              tuple(prepared), canonical_json(asdict(result)))
 
 
 def _capture_metadata(metadata: dict | None, content: str, *, method: str) -> dict:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import GitHubTokenAccessSource
@@ -28,9 +28,12 @@ class GitHubTokenAccessSourceRepository:
     ) -> GitHubTokenAccessSource | None:
         stmt = select(GitHubTokenAccessSource).where(
             GitHubTokenAccessSource.owner_scope == owner_scope,
-            GitHubTokenAccessSource.repo_identity == repo_identity,
+            func.lower(GitHubTokenAccessSource.repo_identity) == repo_identity.lower(),
         )
-        return self.session.scalar(stmt)
+        matches = list(self.session.scalars(stmt.limit(2)))
+        if len(matches) > 1:
+            raise ValueError("Repository URL identity matches multiple access sources; operator reconciliation is required")
+        return matches[0] if matches else None
 
     def upsert(
         self,

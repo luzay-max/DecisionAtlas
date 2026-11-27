@@ -85,6 +85,43 @@ class FakeGitHubClient:
         }[path]
 
 
+def test_prepare_is_write_free_and_legacy_publication_keeps_progress():
+    engine = create_engine("sqlite://")
+    Workspace.__table__.create(engine)
+    Artifact.__table__.create(engine)
+    with Session(engine) as session:
+        session.add(Workspace(slug="prepared", name="Prepared", repo_url="https://github.com/org/repo"))
+        session.commit()
+        importer = GitHubImporter(session, FakeGitHubClient())
+        prepared = importer.prepare_repo(workspace_slug="prepared", repo="org/repo")
+        assert not session.new and not session.dirty
+        assert session.scalars(select(Artifact)).all() == []
+        assert len(prepared.artifacts) == 5
+        session.rollback()
+        progress = []
+        result = importer.import_repo(workspace_slug="prepared", repo="org/repo", progress_callback=progress.append)
+        assert progress == [0, 1, 2, 3, 4, 5]
+        assert result == prepared.result()
+        assert len(session.scalars(select(Artifact)).all()) == 5
+    engine.dispose()
+
+
+def test_prepare_does_not_autoflush_pending_caller_sources():
+    engine = create_engine("sqlite://")
+    Workspace.__table__.create(engine)
+    Artifact.__table__.create(engine)
+    with Session(engine) as session:
+        workspace = Workspace(slug="prepared", name="Prepared", repo_url="https://github.com/org/repo")
+        session.add(workspace)
+        session.commit()
+        pending = Artifact(workspace_id=workspace.id, type="doc", source_id="pending", content="Pending")
+        session.add(pending)
+        GitHubImporter(session, FakeGitHubClient()).prepare_repo(workspace_slug="prepared", repo="org/repo")
+        assert pending in session.new and pending.id is None
+        session.rollback()
+    engine.dispose()
+
+
 def test_document_selection_prefers_high_signal_markdown_paths() -> None:
     selected, skipped = select_high_signal_repository_documents(
         [
