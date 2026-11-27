@@ -87,5 +87,14 @@ jobs:
           DECISIONATLAS_PUBLICATION_PG17_CI_URL: postgresql+psycopg://b04_ci:b04-ephemeral-ci-only@localhost:5432/b07_publication_ci
         run: uv run pytest -q tests/test_import_publication.py tests/test_import_publication_pg17.py
 
+      - name: Create isolated synthetic import index database
+        run: docker exec "${{ job.services.pg.id }}" psql -v ON_ERROR_STOP=1 -U b04_ci -d b04_ci -c 'CREATE DATABASE b07_index_ci'
+
+      - name: Verify fenced index publication and per-Artifact checkpoints on PostgreSQL 17
+        working-directory: services/engine
+        env:
+          DECISIONATLAS_INDEX_PG17_CI_URL: postgresql+psycopg://b04_ci:b04-ephemeral-ci-only@localhost:5432/b07_index_ci
+        run: uv run pytest -q tests/test_import_index_publication.py tests/test_import_index_publication_pg17.py
+
       # This test explicitly rejects the unapproved #34 F06b tables/columns.
       # No production credentials, real repository sources, or dump artifacts.

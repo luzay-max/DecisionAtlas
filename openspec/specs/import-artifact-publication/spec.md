@@ -31,7 +31,7 @@ The PostgreSQL publisher SHALL own a fresh clean READ COMMITTED Session with exp
 - **THEN** it SHALL commit atomically within its budget and invalidation SHALL wait and reread the committed checkpoint.
 
 ### Requirement: Whole-batch publication and checkpoint are atomic
-The publisher SHALL support only a first source-batch checkpoint and SHALL commit all Artifact effects, immutable operation identity, receipt and checkpoint version together. It SHALL reject ambiguous historical source identities, incoming duplicates, target mismatch and unsupported checkpoint transitions, without repairing historical data or changing reviewed decisions.
+The publisher SHALL create only a first source-batch checkpoint and SHALL commit all Artifact effects, immutable operation identity, receipt and checkpoint version together. Later supported index checkpoints SHALL preserve the original artifact_publication record and source receipt version. Source publish repeats and explicit readback SHALL remain valid after index progress without resetting that progress. It SHALL reject ambiguous historical source identities, incoming duplicates, target mismatch and unsupported checkpoint transitions, without repairing historical data or changing reviewed decisions.
 
 #### Scenario: A late row fails
 - **WHEN** one row or checkpoint fails during publication
@@ -40,6 +40,10 @@ The publisher SHALL support only a first source-batch checkpoint and SHALL commi
 #### Scenario: Historical identities are ambiguous
 - **WHEN** the workspace contains null/blank or duplicated Artifact source identities
 - **THEN** publication SHALL refuse the whole batch for operator reconciliation.
+
+#### Scenario: Source receipt after index progress
+- **WHEN** index inventory or per-Artifact completion advances the job checkpoint
+- **THEN** source repeat/readback SHALL return the original verified source receipt and preserve index progress.
 
 ### Requirement: Duplicate publication and uncertain outcomes are explicit
 The publisher SHALL bind a job-scoped operation key to the canonical prepared batch fingerprint and return only immutable receipts after commit. Exact repeats under valid ownership SHALL return the persisted receipt without mutation. Conflicts SHALL fail. Unknown commit errors SHALL propagate without automatic retries; explicit readback SHALL validate target, checkpoint identity and published rows, including after ownership expiry, without executing effects. Absent readback SHALL NOT authorize automatic replay.

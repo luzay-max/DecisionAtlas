@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Artifact, ImportJob, Workspace
 from app.ingest.prepared_import import PreparedArtifact, PreparedImport
+from app.indexing.checkpoint import index_checkpoint
 from app.repositories.artifacts import ArtifactRepository
 from app.repositories.import_admission import ensure_not_quarantined, lock_owner_admission, validate_workspace_identity
 from app.repositories.import_jobs import BLOCKING_IMPORT_STATUSES
@@ -142,19 +143,7 @@ class ImportArtifactPublisher(ImportLeaseRepository):
     def publish(self, lease: Lease, *, operation_key: str, batch: PreparedImport) -> PublicationReceipt:
         fingerprint = self._validate_batch(operation_key, batch)
         with self._publication_transaction() as session:
-            job, now = self._lock_target(session, lease.job_id, batch)
-            if (job is None or job.status != "running" or job.pause_requested_at is not None
-                    or (job.worker_id, job.lease_token, job.lease_generation)
-                    != (lease.worker_id, lease.token, lease.generation)
-                    or job.lease_expires_at is None or now >= job.lease_expires_at):
-                raise PublicationOwnershipLost("Publication requires live running ownership without pause intent")
-            ensure_not_quarantined(session, owner_scope=batch.owner_scope, repo=batch.repo)
-            conflict = session.scalar(select(ImportJob.id).where(
-                ImportJob.workspace_id == batch.workspace_id, ImportJob.id != job.id,
-                ImportJob.status.in_(BLOCKING_IMPORT_STATUSES),
-            ).limit(1))
-            if conflict is not None:
-                raise PublicationConflict("Another unresolved import blocks source publication")
+            job, now = self._admit(session, lease, batch)
             receipt = self._read_checkpoint(session, job, operation_key, fingerprint, batch)
             if receipt is None:
                 self._preflight_history(session, batch)
@@ -183,6 +172,22 @@ class ImportArtifactPublisher(ImportLeaseRepository):
                 receipt = PublicationReceipt(job.job_id, operation_key, fingerprint, 1, ids)
         # A failed/unknown commit never returns a successful receipt or retries.
         return receipt
+
+    def _admit(self, session: Session, lease: Lease, batch: PreparedImport) -> tuple[ImportJob, datetime]:
+        job, now = self._lock_target(session, lease.job_id, batch)
+        if (job is None or job.status != "running" or job.pause_requested_at is not None
+                or (job.worker_id, job.lease_token, job.lease_generation)
+                != (lease.worker_id, lease.token, lease.generation)
+                or job.lease_expires_at is None or now >= job.lease_expires_at):
+            raise PublicationOwnershipLost("Publication requires live running ownership without pause intent")
+        ensure_not_quarantined(session, owner_scope=batch.owner_scope, repo=batch.repo)
+        conflict = session.scalar(select(ImportJob.id).where(
+            ImportJob.workspace_id == batch.workspace_id, ImportJob.id != job.id,
+            ImportJob.status.in_(BLOCKING_IMPORT_STATUSES),
+        ).limit(1))
+        if conflict is not None:
+            raise PublicationConflict("Another unresolved import blocks publication")
+        return job, now
 
     def read_receipt(self, job_id: str, *, operation_key: str, batch: PreparedImport) -> PublicationReceipt | None:
         """Reconcile an uncertain outcome without writes, including after expiry.
@@ -222,9 +227,12 @@ class ImportArtifactPublisher(ImportLeaseRepository):
                 raise PublicationConflict("Publication checkpoint is missing or inconsistent")
             return None
         if (not isinstance(checkpoint, dict) or type(checkpoint.get("schema_version")) is not int
-                or checkpoint.get("schema_version") != 1
-                or checkpoint.get("stage") != "artifacts_published" or job.checkpoint_version != 1):
+                or checkpoint.get("schema_version") != 1):
             raise PublicationConflict("Unsupported publication checkpoint")
+        try:
+            index_checkpoint(checkpoint, job.checkpoint_version)
+        except ValueError as exc:
+            raise PublicationConflict("Unsupported publication checkpoint") from exc
         record = checkpoint.get("artifact_publication")
         if (not isinstance(record, dict) or record.get("operation_key") != operation_key
                 or record.get("batch_fingerprint") != fingerprint):
